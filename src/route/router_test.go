@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/GMWalletApp/epusdt/config"
+	"github.com/GMWalletApp/epusdt/middleware"
 	"github.com/GMWalletApp/epusdt/model/dao"
 	"github.com/GMWalletApp/epusdt/model/data"
 	"github.com/GMWalletApp/epusdt/model/mdb"
@@ -434,6 +435,56 @@ func TestCreateOrderGmpayWhitelistUsesDirectPeerByDefault(t *testing.T) {
 	e.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("forged X-Forwarded-For passed merchant IP whitelist: HTTP %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCreateOrderGmpayWhitelistWithTrustedProxy(t *testing.T) {
+	e := setupTestEnv(t)
+	useRspErrorHTTPStatuses(e)
+	extract, err := middleware.NewClientIPExtractor("192.0.2.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.IPExtractor = extract
+	if err := dao.Mdb.Model(&mdb.ApiKey{}).Where("pid = ?", testAPIToken).Update("ip_whitelist", "198.51.100.8").Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, tt := range []struct {
+		name       string
+		peer       string
+		forwarded  string
+		invalidSig bool
+		want       int
+	}{
+		{"unlisted private peer", "10.20.30.40:43120", "198.51.100.8", false, http.StatusUnauthorized},
+		{"unlisted loopback peer", "127.0.0.1:43120", "198.51.100.8", false, http.StatusUnauthorized},
+		{"unlisted intermediate proxy", "192.0.2.10:43120", "198.51.100.8, 10.20.30.40", false, http.StatusUnauthorized},
+		{"trusted proxy", "192.0.2.10:43120", "198.51.100.8", false, http.StatusOK},
+		{"trusted proxy invalid signature", "192.0.2.10:43120", "198.51.100.8", true, http.StatusUnauthorized},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := signBody(map[string]interface{}{
+				"order_id": fmt.Sprintf("proxy-whitelist-%d", i), "amount": 1.0,
+				"token": "usdt", "currency": "cny", "network": "solana",
+				"notify_url": "https://93.184.216.34/notify",
+			})
+			if tt.invalidSig {
+				payload["signature"] = "invalid"
+			}
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/payments/gmpay/v1/order/create-transaction", strings.NewReader(string(body)))
+			req.RemoteAddr = tt.peer
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			req.Header.Set(echo.HeaderXForwardedFor, tt.forwarded)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			if rec.Code != tt.want {
+				t.Fatalf("HTTP %d, want %d: %s", rec.Code, tt.want, rec.Body.String())
+			}
+		})
 	}
 }
 
@@ -3329,7 +3380,7 @@ func TestSwitchNetwork_OkPayFromEpayWaitSelectPlaceholder(t *testing.T) {
 	}
 }
 
-func TestSwitchNetwork_EpayChildInheritsOriginalType(t *testing.T) {
+func TestSwitchNetwork_EpayChildReturnsOriginalMerchantOrder(t *testing.T) {
 	e := setupTestEnv(t)
 	tradeID := mustCreateEPayOrder(t, e, "epay-switch-child-type-001", "http://localhost/return", url.Values{
 		"type": {"usdt.tron"},
@@ -3357,18 +3408,39 @@ func TestSwitchNetwork_EpayChildInheritsOriginalType(t *testing.T) {
 	if subOrder.EpayType != "usdt.tron" {
 		t.Fatalf("sub-order epay_type = %q, want usdt.tron", subOrder.EpayType)
 	}
-	apiKeyRow, err := data.GetApiKeyByID(subOrder.ApiKeyID)
-	if err != nil {
-		t.Fatalf("load api key: %v", err)
+	childReturn := "/pay/return/" + subTradeID
+	pending := doGet(e, childReturn)
+	if pending.Code != http.StatusFound || pending.Header().Get("Location") != "/pay/checkout-counter/"+subTradeID {
+		t.Fatalf("unpaid child return: %d %q", pending.Code, pending.Header().Get("Location"))
 	}
-	// Verify the callback format after this child has settled.
-	subOrder.Status = mdb.StatusPaySuccess
-	params, err := service.BuildEPayResultParams(subOrder, apiKeyRow)
-	if err != nil {
-		t.Fatalf("BuildEPayResultParams(): %v", err)
+	if err := service.OrderProcessing(&request.OrderProcessingRequest{
+		TradeId: subTradeID, Network: subOrder.Network, Token: subOrder.Token,
+		Currency: subOrder.Currency, ReceiveAddress: subOrder.ReceiveAddress,
+		Amount: subOrder.ActualAmount, BlockTransactionId: "epay-switched-payment",
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if params["type"] != "usdt.tron" {
-		t.Fatalf("callback type = %q, want usdt.tron", params["type"])
+	child := doGet(e, childReturn)
+	parent := doGet(e, "/pay/return/"+tradeID)
+	location := child.Header().Get("Location")
+	if child.Code != http.StatusFound || parent.Code != http.StatusFound || location != parent.Header().Get("Location") {
+		t.Fatalf("paid child and parent should return the same signed merchant URL: child=%s parent=%s", location, parent.Header().Get("Location"))
+	}
+	target, err := url.Parse(location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := target.Query()
+	if q.Get("trade_no") != tradeID || q.Get("out_trade_no") != "epay-switch-child-type-001" || q.Get("type") != "usdt.tron" || q.Get("sign") == "" {
+		t.Fatalf("unexpected merchant return parameters: %v", q)
+	}
+	// A paid attempt alone must never sign success for an unpaid merchant order.
+	if err := dao.Mdb.Model(&mdb.Orders{}).Where("trade_id = ?", tradeID).Update("status", mdb.StatusWaitPay).Error; err != nil {
+		t.Fatal(err)
+	}
+	rejected := doGet(e, childReturn)
+	if rejected.Code != http.StatusBadRequest || rejected.Header().Get("Location") != "" {
+		t.Fatalf("inconsistent payment state returned %d %q", rejected.Code, rejected.Header().Get("Location"))
 	}
 }
 
